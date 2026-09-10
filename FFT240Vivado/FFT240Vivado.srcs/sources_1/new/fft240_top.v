@@ -2,13 +2,13 @@
 
 // 240 点 mixed-radix FFT 顶层。
 //
-// 当前实现采用并行验证结构，便于先验证 240 点混合基 FFT 的地址关系和数值正确性：
+// 当前实现的第一级采用单核时序复用结构：
 //   1. 接收并缓存 240 个输入采样。
-//   2. 15 组 16 点 FFT：
+//   2. 用 1 个 16 点 FFT core 连续处理 15 组数据：
 //        A[n15][k16] = FFT16{x[n15 + 15*n16]}, n15=0..14。
-//   3. 乘 240 点级间旋转因子：
+//   3. 每组配置 16 路复乘，乘 240 点级间旋转因子并写入行缓存：
 //        B[n15][k16] = A[n15][k16] * W240^(n15*k16)。
-//   4. 16 组 15 点 FFT：
+//   4. 保留 16 组并行 15 点 FFT：
 //        对每个 k16，FFT15{B[0..14][k16]}。
 //   5. 输出自然频率顺序：
 //        X[k16 + 16*k15]。
@@ -40,8 +40,10 @@ module fft240_top #(
 
     wire [ADDR_WIDTH-1:0] load_addr;
     wire [ADDR_WIDTH-1:0] out_addr;
-    wire fft16_start;
+    wire fft16_batch_start;
     wire fft15_start;
+    wire fft16_done;
+    wire fft15_done;
 
     fft240_ctrl #(
         .N(N),
@@ -50,9 +52,11 @@ module fft240_top #(
         .clk(clk),
         .rst_n(rst_n),
         .in_valid(in_valid),
+        .fft16_done(fft16_done),
+        .fft15_done(fft15_done),
         .in_ready(in_ready),
         .load_addr(load_addr),
-        .fft16_start(fft16_start),
+        .fft16_start(fft16_batch_start),
         .fft15_start(fft15_start),
         .out_addr(out_addr),
         .out_valid(out_valid),
@@ -60,7 +64,7 @@ module fft240_top #(
         .busy(busy)
     );
 
-    // 输入帧缓存。当前并行验证结构直接用寄存器阵列保存一帧 240 点数据。
+    // 输入帧缓存。A 方案暂时保留寄存器阵列，后续全链路复用时再替换为 RAM。
     reg signed [WIDTH-1:0] frame_re [0:N-1];
     reg signed [WIDTH-1:0] frame_im [0:N-1];
 
@@ -79,76 +83,141 @@ module fft240_top #(
         end
     end
 
-    // 第一级：15 个 16 点 FFT core。
-    wire [N16*WIDTH-1:0] fft16_x_re [0:N15-1];
-    wire [N16*WIDTH-1:0] fft16_x_im [0:N15-1];
-    wire [N16*WIDTH-1:0] fft16_y_re [0:N15-1];
-    wire [N16*WIDTH-1:0] fft16_y_im [0:N15-1];
-    wire fft16_valid [0:N15-1];
+    // 第一级：先把当前 n15 组的 16 个 stride=15 输入锁存到输入寄存器，
+    // 再送入唯一的 FFT16 core。输入寄存器隔离了 frame 的 15:1 选择器与
+    // FFT16 的四级组合蝶形关键路径；稳态下仍可每拍启动一个新组。
+    reg [N16*WIDTH-1:0] fft16_x_re;
+    reg [N16*WIDTH-1:0] fft16_x_im;
+    reg fft16_input_valid;
+    reg [3:0] fft16_input_group;
+    reg fft16_load_active;
+    reg [3:0] fft16_load_group;
 
-    genvar n15_a;
-    genvar n16_a;
-    generate
-        for (n15_a = 0; n15_a < N15; n15_a = n15_a + 1) begin : gen_fft16_group
-            for (n16_a = 0; n16_a < N16; n16_a = n16_a + 1) begin : gen_fft16_pack
-                // 第一级 16 点 FFT 的输入为 stride=15 的采样序列。
-                assign fft16_x_re[n15_a][n16_a*WIDTH +: WIDTH] = frame_re[n15_a + N15*n16_a];
-                assign fft16_x_im[n15_a][n16_a*WIDTH +: WIDTH] = frame_im[n15_a + N15*n16_a];
+    integer n16_load;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            fft16_x_re <= {N16*WIDTH{1'b0}};
+            fft16_x_im <= {N16*WIDTH{1'b0}};
+            fft16_input_valid <= 1'b0;
+            fft16_input_group <= 4'd0;
+            fft16_load_active <= 1'b0;
+            fft16_load_group <= 4'd0;
+        end else if (fft16_batch_start) begin
+            // 先装入 n15=0；下一拍 core 才会看到 input_valid=1。
+            for (n16_load = 0; n16_load < N16; n16_load = n16_load + 1) begin
+                fft16_x_re[n16_load*WIDTH +: WIDTH] <= frame_re[N15*n16_load];
+                fft16_x_im[n16_load*WIDTH +: WIDTH] <= frame_im[N15*n16_load];
             end
+            fft16_input_valid <= 1'b1;
+            fft16_input_group <= 4'd0;
+            fft16_load_active <= 1'b1;
+            fft16_load_group <= 4'd1;
+        end else if (fft16_load_active) begin
+            for (n16_load = 0; n16_load < N16; n16_load = n16_load + 1) begin
+                fft16_x_re[n16_load*WIDTH +: WIDTH] <=
+                    frame_re[fft16_load_group + N15*n16_load];
+                fft16_x_im[n16_load*WIDTH +: WIDTH] <=
+                    frame_im[fft16_load_group + N15*n16_load];
+            end
+            fft16_input_valid <= 1'b1;
+            fft16_input_group <= fft16_load_group;
 
-            fft16_radix2_core #(
-                .WIDTH(WIDTH),
-                .FRAC(FRAC)
-            ) u_fft16 (
-                .clk(clk),
-                .rst_n(rst_n),
-                .start(fft16_start),
-                .x_re(fft16_x_re[n15_a]),
-                .x_im(fft16_x_im[n15_a]),
-                .valid(fft16_valid[n15_a]),
-                .y_re(fft16_y_re[n15_a]),
-                .y_im(fft16_y_im[n15_a])
-            );
+            if (fft16_load_group == N15 - 1) begin
+                fft16_load_active <= 1'b0;
+            end else begin
+                fft16_load_group <= fft16_load_group + 1'b1;
+            end
+        end else begin
+            fft16_input_valid <= 1'b0;
         end
-    endgenerate
+    end
 
-    // 第二步：乘 W240^(n15*k16) 级间旋转因子。
-    wire signed [WIDTH-1:0] twiddled_re [0:N-1];
-    wire signed [WIDTH-1:0] twiddled_im [0:N-1];
+    wire [N16*WIDTH-1:0] fft16_y_re;
+    wire [N16*WIDTH-1:0] fft16_y_im;
+    wire fft16_valid;
 
-    genvar n15_t;
+    fft16_radix2_core #(
+        .WIDTH(WIDTH),
+        .FRAC(FRAC)
+    ) u_fft16_shared (
+        .clk(clk),
+        .rst_n(rst_n),
+        .start(fft16_input_valid),
+        .x_re(fft16_x_re),
+        .x_im(fft16_x_im),
+        .valid(fft16_valid),
+        .y_re(fft16_y_re),
+        .y_im(fft16_y_im)
+    );
+
+    // 与 FFT16 寄存输出同行的 n15 标签。另一个 posedge 写回块在同一时钟沿
+    // 看到的是更新前的 valid/y/tag，三者始终对应同一个已完成组。
+    reg [3:0] fft16_output_group;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            fft16_output_group <= 4'd0;
+        end else if (fft16_input_valid) begin
+            fft16_output_group <= fft16_input_group;
+        end
+    end
+
+    // 每次只为当前 FFT16 输出组配置 16 路 twiddle 复乘。结果按
+    // twiddled_row[n15][k16] 保存，供保留的 16 个并行 FFT15 使用。
+    wire [N16*WIDTH-1:0] twiddle_row_re;
+    wire [N16*WIDTH-1:0] twiddle_row_im;
+    reg [N16*WIDTH-1:0] twiddled_row_re [0:N15-1];
+    reg [N16*WIDTH-1:0] twiddled_row_im [0:N15-1];
+
     genvar k16_t;
     generate
-        for (n15_t = 0; n15_t < N15; n15_t = n15_t + 1) begin : gen_twiddle_row
-            for (k16_t = 0; k16_t < N16; k16_t = k16_t + 1) begin : gen_twiddle_col
-                localparam [7:0] TW_ADDR = n15_t * k16_t;
+        for (k16_t = 0; k16_t < N16; k16_t = k16_t + 1) begin : gen_shared_twiddle
+            localparam [7:0] K16_INDEX = k16_t;
+            wire [7:0] group_index_ext;
+            wire [7:0] twiddle_index;
+            wire signed [WIDTH-1:0] w_re;
+            wire signed [WIDTH-1:0] w_im;
+            wire signed [WIDTH-1:0] product_re;
+            wire signed [WIDTH-1:0] product_im;
 
-                wire signed [WIDTH-1:0] w_re;
-                wire signed [WIDTH-1:0] w_im;
+            assign group_index_ext = {4'b0000, fft16_output_group};
+            assign twiddle_index = group_index_ext * K16_INDEX;
 
-                fft240_twiddle_rom #(
-                    .WIDTH(WIDTH),
-                    .FRAC(FRAC)
-                ) u_tw_rom (
-                    .index(TW_ADDR),
-                    .w_re(w_re),
-                    .w_im(w_im)
-                );
+            fft240_twiddle_rom #(
+                .WIDTH(WIDTH),
+                .FRAC(FRAC)
+            ) u_tw_rom (
+                .index(twiddle_index),
+                .w_re(w_re),
+                .w_im(w_im)
+            );
 
-                fft240_complex_mult #(
-                    .WIDTH(WIDTH),
-                    .FRAC(FRAC)
-                ) u_tw_mult (
-                    .ar(fft16_y_re[n15_t][k16_t*WIDTH +: WIDTH]),
-                    .ai(fft16_y_im[n15_t][k16_t*WIDTH +: WIDTH]),
-                    .br(w_re),
-                    .bi(w_im),
-                    .yr(twiddled_re[n15_t*N16 + k16_t]),
-                    .yi(twiddled_im[n15_t*N16 + k16_t])
-                );
-            end
+            fft240_complex_mult #(
+                .WIDTH(WIDTH),
+                .FRAC(FRAC)
+            ) u_tw_mult (
+                .ar(fft16_y_re[k16_t*WIDTH +: WIDTH]),
+                .ai(fft16_y_im[k16_t*WIDTH +: WIDTH]),
+                .br(w_re),
+                .bi(w_im),
+                .yr(product_re),
+                .yi(product_im)
+            );
+
+            assign twiddle_row_re[k16_t*WIDTH +: WIDTH] = product_re;
+            assign twiddle_row_im[k16_t*WIDTH +: WIDTH] = product_im;
         end
     endgenerate
+
+    always @(posedge clk) begin
+        if (fft16_valid) begin
+            twiddled_row_re[fft16_output_group] <= twiddle_row_re;
+            twiddled_row_im[fft16_output_group] <= twiddle_row_im;
+        end
+    end
+
+    // 当最后一组结果稳定时通知控制器。该信号所在的下一个上升沿同时完成
+    // n15=14 的缓存写入，随后才进入 FFT15_START，避免读取旧的最后一行。
+    assign fft16_done = fft16_valid && (fft16_output_group == N15 - 1);
 
     // 第三级：16 个 15 点 mixed-radix FFT core。
     wire [N15*WIDTH-1:0] fft15_x_re [0:N16-1];
@@ -163,8 +232,10 @@ module fft240_top #(
         for (k16_b = 0; k16_b < N16; k16_b = k16_b + 1) begin : gen_fft15_group
             for (n15_b = 0; n15_b < N15; n15_b = n15_b + 1) begin : gen_fft15_pack
                 // 每个 15 点 FFT 处理固定 k16 下的 B[0..14][k16]。
-                assign fft15_x_re[k16_b][n15_b*WIDTH +: WIDTH] = twiddled_re[n15_b*N16 + k16_b];
-                assign fft15_x_im[k16_b][n15_b*WIDTH +: WIDTH] = twiddled_im[n15_b*N16 + k16_b];
+                assign fft15_x_re[k16_b][n15_b*WIDTH +: WIDTH] =
+                    twiddled_row_re[n15_b][k16_b*WIDTH +: WIDTH];
+                assign fft15_x_im[k16_b][n15_b*WIDTH +: WIDTH] =
+                    twiddled_row_im[n15_b][k16_b*WIDTH +: WIDTH];
             end
 
             fft15_mixed_core #(
@@ -182,6 +253,9 @@ module fft240_top #(
             );
         end
     endgenerate
+
+    // 16 个 FFT15 同拍启动且延迟一致，任取一路 valid 即可表示整级完成。
+    assign fft15_done = fft15_valid[0];
 
     // 把 16 组 FFT15 输出重排成自然频率顺序 X[k16 + 16*k15]。
     wire [N*WIDTH-1:0] final_re_bus;

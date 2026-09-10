@@ -21,6 +21,8 @@ module tb_fft240_top;
     localparam integer Q_SCALE = 1 << FRAC;
     localparam real PI = 3.14159265358979323846;
     localparam real RTL_SCALE_COMP = 512.0;
+    localparam integer EXPECTED_LAST_INPUT_TO_FIRST_OUTPUT = 20;
+    localparam integer WATCHDOG_CYCLES = 2000;
 
     reg clk;
     reg rst_n;
@@ -37,10 +39,16 @@ module tb_fft240_top;
 
     integer n;
     integer out_count;
+    integer input_count;
+    integer cycle_count;
+    integer last_input_cycle;
+    integer first_output_cycle;
     integer f_in;
     integer f_out;
     real x_val;
     reg signed [WIDTH-1:0] q_val;
+    reg first_output_seen;
+    reg frame_done;
 
     fft240_top #(
         .WIDTH(WIDTH),
@@ -59,7 +67,7 @@ module tb_fft240_top;
         .busy(busy)
     );
 
-    initial begin
+    initial begin   //产生周期信号
         clk = 1'b0;
         forever #5 clk = ~clk;
     end
@@ -108,28 +116,91 @@ module tb_fft240_top;
             in_valid = 1'b1;
             in_re = q_val;
             in_im = {WIDTH{1'b0}};
-            $fwrite(f_in, "%0d,%.12f,%0d,%0d\n", idx, x_val, q_val, 0);
+            $fwrite(f_in, "%0d,%.12f,%0d,%0d\n", idx, x_val, q_val, 0); //写入量化后的初始值
 
             @(posedge clk);
 
-            // 采样完成后再到负沿撤销，避免和 DUT 的正沿采样产生竞争。
-            @(negedge clk);
-            in_valid = 1'b0;
-            in_re = {WIDTH{1'b0}};
-            in_im = {WIDTH{1'b0}};
+            // 下一次调用会在下一个负沿更新数据；valid 保持为 1，
+            // 因此可验证 DUT 连续 240 拍接收一帧的能力。
         end
     endtask
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            out_count <= 0;
-        end else if (out_valid) begin
-            $fwrite(f_out, "%0d,%0d,%0d\n", out_count, $signed(out_re), $signed(out_im));
-            out_count <= out_count + 1;
+            out_count = 0;
+            input_count = 0;
+            cycle_count = 0;
+            last_input_cycle = -1;
+            first_output_cycle = -1;
+            first_output_seen = 1'b0;
+            frame_done = 1'b0;
+        end else begin
+            cycle_count = cycle_count + 1;
 
-            if (out_last) begin
-                $display("FFT240 output complete. points=%0d, rtl_scale_compensation=%.1f",
-                         out_count + 1, RTL_SCALE_COMP);
+            if ($isunknown({in_ready, out_valid, out_last, busy})) begin
+                $fatal(1, "ERROR: control output contains X/Z at cycle %0d", cycle_count);
+            end
+
+            if (in_valid && in_ready) begin
+                input_count = input_count + 1;
+                if (input_count > N) begin
+                    $fatal(1, "ERROR: accepted more than %0d input samples", N);
+                end
+                if (input_count == N) begin
+                    last_input_cycle = cycle_count;
+                end
+            end
+
+            if ((last_input_cycle >= 0) &&
+                (cycle_count > last_input_cycle) &&
+                !frame_done) begin
+                if (in_ready !== 1'b0 || busy !== 1'b1) begin
+                    $fatal(1, "ERROR: ready/busy protocol violation during processing at cycle %0d",
+                           cycle_count);
+                end
+            end
+
+            if (out_last && !out_valid) begin
+                $fatal(1, "ERROR: out_last asserted without out_valid at cycle %0d", cycle_count);
+            end
+
+            if (out_valid) begin
+                if ($isunknown({out_re, out_im})) begin
+                    $fatal(1, "ERROR: FFT output contains X/unknown data at index %0d", out_count);
+                end
+
+                if (!first_output_seen) begin
+                    first_output_seen = 1'b1;
+                    first_output_cycle = cycle_count;
+                    if (input_count != N) begin
+                        $fatal(1, "ERROR: output started after only %0d input samples", input_count);
+                    end
+                    if ((first_output_cycle - last_input_cycle) !=
+                        EXPECTED_LAST_INPUT_TO_FIRST_OUTPUT) begin
+                        $fatal(1,
+                               "ERROR: last-input to first-output latency=%0d, expected=%0d",
+                               first_output_cycle - last_input_cycle,
+                               EXPECTED_LAST_INPUT_TO_FIRST_OUTPUT);
+                    end
+                    $display("FFT240 first output latency: %0d cycles",
+                             first_output_cycle - last_input_cycle);
+                end
+
+                if (out_last !== (out_count == N - 1)) begin
+                    $fatal(1, "ERROR: out_last mismatch at output index %0d", out_count);
+                end
+
+                $fwrite(f_out, "%0d,%0d,%0d\n",
+                        out_count, $signed(out_re), $signed(out_im)); //保存FFT之后的值
+                out_count = out_count + 1;
+
+                if (out_last) begin
+                    frame_done = 1'b1;
+                    $display("FFT240 output complete. points=%0d, rtl_scale_compensation=%.1f",
+                             out_count, RTL_SCALE_COMP);
+                end
+            end else if (first_output_seen && !frame_done) begin
+                $fatal(1, "ERROR: out_valid gap inside output frame at cycle %0d", cycle_count);
             end
         end
     end
@@ -139,8 +210,7 @@ module tb_fft240_top;
         f_out = $fopen("D:/PythonProject/FFT/FFT240Vivado/sim/fft240_rtl_output.csv", "w");
 
         if (f_in == 0 || f_out == 0) begin
-            $display("ERROR: failed to open output CSV files.");
-            $finish;
+            $fatal(1, "ERROR: failed to open output CSV files.");
         end
 
         $fwrite(f_in, "index,x_float,x_q14_re,x_q14_im\n");
@@ -151,8 +221,15 @@ module tb_fft240_top;
         in_re = {WIDTH{1'b0}};
         in_im = {WIDTH{1'b0}};
         out_count = 0;
+        input_count = 0;
+        cycle_count = 0;
+        last_input_cycle = -1;
+        first_output_cycle = -1;
+        first_output_seen = 1'b0;
+        frame_done = 1'b0;
 
         repeat (10) @(posedge clk);
+        @(negedge clk);
         rst_n = 1'b1;
         repeat (5) @(posedge clk);
 
@@ -160,55 +237,41 @@ module tb_fft240_top;
             send_sample(n);
         end
 
-        repeat (1) @(posedge clk);
-        #1;
-        $display("DEBUG after LOAD: frame[0]=%0d frame[1]=%0d frame[239]=%0d",
-                 dut.frame_re[0], dut.frame_re[1], dut.frame_re[239]);
+        // 最后一个样本在正沿被 DUT 接收后，到负沿再撤销输入，避免竞争。
+        @(negedge clk);
+        in_valid = 1'b0;
+        in_re = {WIDTH{1'b0}};
+        in_im = {WIDTH{1'b0}};
 
-        repeat (1) @(posedge clk);
-        #1;
-        $display("DEBUG after FFT16: fft16_y[0][0]=%0d fft16_y[0][1]=%0d fft16_y[14][15]=%0d",
-                 dut.fft16_y_re[0][0*WIDTH +: WIDTH],
-                 dut.fft16_y_re[0][1*WIDTH +: WIDTH],
-                 dut.fft16_y_re[14][15*WIDTH +: WIDTH]);
-        $display("DEBUG after FFT16/twiddle: twiddled[0]=%0d twiddled[1]=%0d fft15_x[0][0]=%0d fft15_x[10][0]=%0d",
-                 dut.twiddled_re[0],
-                 dut.twiddled_re[1],
-                 dut.fft15_x_re[0][0*WIDTH +: WIDTH],
-                 dut.fft15_x_re[10][0*WIDTH +: WIDTH]);
+        if (input_count != N) begin
+            $fatal(1, "ERROR: accepted input count=%0d, expected=%0d", input_count, N);
+        end
 
-        repeat (1) @(posedge clk);
-        #1;
-        $display("DEBUG after FFT15: fft15_y[0][0]=%0d fft15_y[10][0]=%0d fft15_y[15][0]=%0d",
-                 dut.fft15_y_re[0][0*WIDTH +: WIDTH],
-                 dut.fft15_y_re[10][0*WIDTH +: WIDTH],
-                 dut.fft15_y_re[15][0*WIDTH +: WIDTH]);
-        $display("DEBUG FFT15 internals: part0=%0d tw0=%0d out0=%0d",
-                 dut.gen_fft15_group[0].u_fft15.part_re[0],
-                 dut.gen_fft15_group[0].u_fft15.tw_re[0],
-                 dut.gen_fft15_group[0].u_fft15.out_re[0]);
-        $display("DEBUG final bins: X[0]=%0d+j%0d X[2]=%0d+j%0d X[10]=%0d+j%0d X[20]=%0d+j%0d X[220]=%0d+j%0d X[230]=%0d+j%0d",
-                 $signed(dut.final_re_bus[0*WIDTH +: WIDTH]),
-                 $signed(dut.final_im_bus[0*WIDTH +: WIDTH]),
-                 $signed(dut.final_re_bus[2*WIDTH +: WIDTH]),
-                 $signed(dut.final_im_bus[2*WIDTH +: WIDTH]),
-                 $signed(dut.final_re_bus[10*WIDTH +: WIDTH]),
-                 $signed(dut.final_im_bus[10*WIDTH +: WIDTH]),
-                 $signed(dut.final_re_bus[20*WIDTH +: WIDTH]),
-                 $signed(dut.final_im_bus[20*WIDTH +: WIDTH]),
-                 $signed(dut.final_re_bus[220*WIDTH +: WIDTH]),
-                 $signed(dut.final_im_bus[220*WIDTH +: WIDTH]),
-                 $signed(dut.final_re_bus[230*WIDTH +: WIDTH]),
-                 $signed(dut.final_im_bus[230*WIDTH +: WIDTH]));
-        $display("DEBUG fft15 groups: g0_y0=%0d g2_y0=%0d g10_y0=%0d g4_y1=%0d g10_y13=%0d g6_y14=%0d",
-                 dut.fft15_y_re[0][0*WIDTH +: WIDTH],
-                 dut.fft15_y_re[2][0*WIDTH +: WIDTH],
-                 dut.fft15_y_re[10][0*WIDTH +: WIDTH],
-                 dut.fft15_y_re[4][1*WIDTH +: WIDTH],
-                 dut.fft15_y_re[10][13*WIDTH +: WIDTH],
-                 dut.fft15_y_re[6][14*WIDTH +: WIDTH]);
+        fork
+            begin : wait_for_output
+                wait (frame_done);
+            end
+            begin : output_watchdog
+                repeat (WATCHDOG_CYCLES) @(posedge clk);
+                #1;
+                if (!frame_done) begin
+                    $fatal(1, "ERROR: FFT240 output timeout after %0d cycles", WATCHDOG_CYCLES);
+                end
+            end
+        join_any
+        disable fork;
 
-        wait (out_last);
+        if (out_count != N) begin
+            $fatal(1, "ERROR: output count=%0d, expected=%0d", out_count, N);
+        end
+
+        @(posedge clk);
+        #1;
+        if (in_ready !== 1'b1 || busy !== 1'b0 ||
+            out_valid !== 1'b0 || out_last !== 1'b0) begin
+            $fatal(1, "ERROR: DUT did not return to idle after output frame");
+        end
+
         repeat (10) @(posedge clk);
 
         $fclose(f_in);

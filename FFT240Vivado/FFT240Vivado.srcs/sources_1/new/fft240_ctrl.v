@@ -2,12 +2,12 @@
 
 // FFT240 顶层控制状态机。
 //
-// 当前顶层采用并行验证结构：
+// 当前顶层采用分阶段调度结构：
 //   1. LOAD：接收 240 个输入采样。
-//   2. START_FFT16：启动 15 个并行 16 点 radix-2 FFT core。
-//   3. WAIT_FFT16：等待 FFT16 输出寄存器稳定。
+//   2. START_FFT16：启动共享 FFT16 的 15 组时序调度。
+//   3. WAIT_FFT16：等待全部 15 组 FFT16/twiddle 结果写回。
 //   4. START_FFT15：启动 16 个并行 15 点 mixed-radix FFT core。
-//   5. WAIT_FFT15：等待 FFT15 输出寄存器稳定。
+//   5. WAIT_FFT15：等待 FFT15 输出有效。
 //   6. OUTPUT：按自然频率顺序输出 240 个 FFT 结果。
 module fft240_ctrl #(
     parameter N = 240,
@@ -16,6 +16,8 @@ module fft240_ctrl #(
     input clk,
     input rst_n,
     input in_valid,
+    input fft16_done,
+    input fft15_done,
     output in_ready,
     output [ADDR_WIDTH-1:0] load_addr,
     output fft16_start,
@@ -73,7 +75,9 @@ module fft240_ctrl #(
                 end
 
                 ST_WAIT_FFT16: begin
-                    state <= ST_START_FFT15;
+                    if (fft16_done) begin
+                        state <= ST_START_FFT15;
+                    end
                 end
 
                 ST_START_FFT15: begin
@@ -81,8 +85,10 @@ module fft240_ctrl #(
                 end
 
                 ST_WAIT_FFT15: begin
-                    out_count <= {ADDR_WIDTH{1'b0}};
-                    state <= ST_OUTPUT;
+                    if (fft15_done) begin
+                        out_count <= {ADDR_WIDTH{1'b0}};
+                        state <= ST_OUTPUT;
+                    end
                 end
 
                 ST_OUTPUT: begin
