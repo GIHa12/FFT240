@@ -58,7 +58,7 @@ xvlog.pb
 FFT240Vivado/sim/fft240_input.csv
 FFT240Vivado/sim/fft240_rtl_output.csv
 FFT240Vivado/sim/fft240_compare.csv
-
+FFT240Vivado/dfx_runtime.txt
 # Local notes
 FFT240_PROJECT_SUMMARY.md
 verilog开发注意文档.md

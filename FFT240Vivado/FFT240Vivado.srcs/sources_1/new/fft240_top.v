@@ -105,7 +105,7 @@ module fft240_top #(
         end else if (fft16_batch_start) begin
             // 先装入 n15=0；下一拍 core 才会看到 input_valid=1。
             for (n16_load = 0; n16_load < N16; n16_load = n16_load + 1) begin
-                fft16_x_re[n16_load*WIDTH +: WIDTH] <= frame_re[N15*n16_load];
+                fft16_x_re[n16_load*WIDTH +: WIDTH] <= frame_re[N15*n16_load];  //预加载第一组，偏置为0，步长为15采样取点
                 fft16_x_im[n16_load*WIDTH +: WIDTH] <= frame_im[N15*n16_load];
             end
             fft16_input_valid <= 1'b1;
@@ -115,7 +115,7 @@ module fft240_top #(
         end else if (fft16_load_active) begin
             for (n16_load = 0; n16_load < N16; n16_load = n16_load + 1) begin
                 fft16_x_re[n16_load*WIDTH +: WIDTH] <=
-                    frame_re[fft16_load_group + N15*n16_load];
+                    frame_re[fft16_load_group + N15*n16_load];  //后续偏置为fft16_load_group
                 fft16_x_im[n16_load*WIDTH +: WIDTH] <=
                     frame_im[fft16_load_group + N15*n16_load];
             end
