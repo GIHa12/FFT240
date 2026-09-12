@@ -21,7 +21,7 @@ module tb_fft240_top;
     localparam integer Q_SCALE = 1 << FRAC;
     localparam real PI = 3.14159265358979323846;
     localparam real RTL_SCALE_COMP = 512.0;
-    localparam integer EXPECTED_LAST_INPUT_TO_FIRST_OUTPUT = 20;
+    localparam integer EXPECTED_LAST_INPUT_TO_FIRST_OUTPUT = 36;
     localparam integer WATCHDOG_CYCLES = 2000;
 
     reg clk;

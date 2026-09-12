@@ -2,13 +2,13 @@
 
 // 240 点 mixed-radix FFT 顶层。
 //
-// 当前实现的第一级采用单核时序复用结构：
+// 两级都采用单核时序复用结构：
 //   1. 接收并缓存 240 个输入采样。
 //   2. 用 1 个 16 点 FFT core 连续处理 15 组数据：
 //        A[n15][k16] = FFT16{x[n15 + 15*n16]}, n15=0..14。
 //   3. 每组配置 16 路复乘，乘 240 点级间旋转因子并写入行缓存：
 //        B[n15][k16] = A[n15][k16] * W240^(n15*k16)。
-//   4. 保留 16 组并行 15 点 FFT：
+//   4. 用 1 个 15 点 FFT core 连续处理 16 组数据：
 //        对每个 k16，FFT15{B[0..14][k16]}。
 //   5. 输出自然频率顺序：
 //        X[k16 + 16*k15]。
@@ -253,62 +253,103 @@ module fft240_top #(
     // n15=14 的缓存写入，随后才进入 FFT15_START，避免读取旧的最后一行。
     assign fft16_done = fft16_valid && (fft16_output_group == N15 - 1);
 
-    // 第三级：16 个 15 点 mixed-radix FFT core。
-    wire [N15*WIDTH-1:0] fft15_x_re [0:N16-1];
-    wire [N15*WIDTH-1:0] fft15_x_im [0:N16-1];
-    wire [N15*WIDTH-1:0] fft15_y_re [0:N16-1];
-    wire [N15*WIDTH-1:0] fft15_y_im [0:N16-1];
-    wire fft15_valid [0:N16-1];
+    // 第三级：单个 15 点 mixed-radix FFT core，串行复用 16 次。
+    // 与第一级的 FFT16 结构对称：先把当前 k16 组的 15 个输入
+    // （B[0..14][k16]，即 twiddled_row 的第 k16 列）锁存进输入寄存器，
+    // 再送入唯一的 FFT15 core；稳态下每个时钟拍启动一个 k16。
+    reg [N15*WIDTH-1:0] fft15_in_re;
+    reg [N15*WIDTH-1:0] fft15_in_im;
+    reg fft15_input_valid;
+    reg [3:0] fft15_input_group;
+    reg fft15_load_active;
+    reg [3:0] fft15_load_group;
 
-    genvar k16_b;
-    genvar n15_b;
-    generate
-        for (k16_b = 0; k16_b < N16; k16_b = k16_b + 1) begin : gen_fft15_group
-            for (n15_b = 0; n15_b < N15; n15_b = n15_b + 1) begin : gen_fft15_pack
-                // 每个 15 点 FFT 处理固定 k16 下的 B[0..14][k16]。
-                assign fft15_x_re[k16_b][n15_b*WIDTH +: WIDTH] =
-                    twiddled_row_re[n15_b][k16_b*WIDTH +: WIDTH];
-                assign fft15_x_im[k16_b][n15_b*WIDTH +: WIDTH] =
-                    twiddled_row_im[n15_b][k16_b*WIDTH +: WIDTH];
+    integer n15_load;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            fft15_in_re <= {N15*WIDTH{1'b0}};
+            fft15_in_im <= {N15*WIDTH{1'b0}};
+            fft15_input_valid <= 1'b0;
+            fft15_input_group <= 4'd0;
+            fft15_load_active <= 1'b0;
+            fft15_load_group <= 4'd0;
+        end else if (fft15_start) begin
+            // 先装入 k16=0；下一拍 core 才会看到 input_valid=1。
+            for (n15_load = 0; n15_load < N15; n15_load = n15_load + 1) begin
+                fft15_in_re[n15_load*WIDTH +: WIDTH] <= twiddled_row_re[n15_load][0*WIDTH +: WIDTH];
+                fft15_in_im[n15_load*WIDTH +: WIDTH] <= twiddled_row_im[n15_load][0*WIDTH +: WIDTH];
             end
+            fft15_input_valid <= 1'b1;
+            fft15_input_group <= 4'd0;
+            fft15_load_active <= 1'b1;
+            fft15_load_group <= 4'd1;
+        end else if (fft15_load_active) begin
+            // 取 twiddled_row 的第 fft15_load_group 列作为下一组输入。
+            for (n15_load = 0; n15_load < N15; n15_load = n15_load + 1) begin
+                fft15_in_re[n15_load*WIDTH +: WIDTH] <=
+                    twiddled_row_re[n15_load][fft15_load_group*WIDTH +: WIDTH];
+                fft15_in_im[n15_load*WIDTH +: WIDTH] <=
+                    twiddled_row_im[n15_load][fft15_load_group*WIDTH +: WIDTH];
+            end
+            fft15_input_valid <= 1'b1;
+            fft15_input_group <= fft15_load_group;
 
-            fft15_mixed_core #(
-                .WIDTH(WIDTH),
-                .FRAC(FRAC)
-            ) u_fft15 (
-                .clk(clk),
-                .rst_n(rst_n),
-                .start(fft15_start),
-                .x_re(fft15_x_re[k16_b]),
-                .x_im(fft15_x_im[k16_b]),
-                .valid(fft15_valid[k16_b]),
-                .y_re(fft15_y_re[k16_b]),
-                .y_im(fft15_y_im[k16_b])
-            );
+            if (fft15_load_group == N16 - 1) begin
+                fft15_load_active <= 1'b0;
+            end else begin
+                fft15_load_group <= fft15_load_group + 1'b1;
+            end
+        end else begin
+            fft15_input_valid <= 1'b0;
         end
-    endgenerate
+    end
 
-    // 16 个 FFT15 同拍启动且延迟一致，任取一路 valid 即可表示整级完成。
-    assign fft15_done = fft15_valid[0];
+    wire [N15*WIDTH-1:0] fft15_y_re;
+    wire [N15*WIDTH-1:0] fft15_y_im;
+    wire fft15_valid;
 
-    // 把 16 组 FFT15 输出重排成自然频率顺序 X[k16 + 16*k15]。
-    wire [N*WIDTH-1:0] final_re_bus;
-    wire [N*WIDTH-1:0] final_im_bus;
+    fft15_mixed_core #(
+        .WIDTH(WIDTH),
+        .FRAC(FRAC)
+    ) u_fft15_shared (
+        .clk(clk),
+        .rst_n(rst_n),
+        .start(fft15_input_valid),
+        .x_re(fft15_in_re),
+        .x_im(fft15_in_im),
+        .valid(fft15_valid),
+        .y_re(fft15_y_re),
+        .y_im(fft15_y_im)
+    );
 
-    genvar k16_o;
-    genvar k15_o;
-    generate
-        for (k16_o = 0; k16_o < N16; k16_o = k16_o + 1) begin : gen_output_k16
-            for (k15_o = 0; k15_o < N15; k15_o = k15_o + 1) begin : gen_output_k15
-                assign final_re_bus[(k16_o + N16*k15_o)*WIDTH +: WIDTH] =
-                    fft15_y_re[k16_o][k15_o*WIDTH +: WIDTH];
-                assign final_im_bus[(k16_o + N16*k15_o)*WIDTH +: WIDTH] =
-                    fft15_y_im[k16_o][k15_o*WIDTH +: WIDTH];
+    // 与 FFT15 寄存输出同行的 k16 标签，用于把结果写回 natural-order 缓存。
+    reg [3:0] fft15_output_group;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            fft15_output_group <= 4'd0;
+        end else if (fft15_input_valid) begin
+            fft15_output_group <= fft15_input_group;
+        end
+    end
+
+    // 结果缓存：result[k16 + 16*k15] 即自然频率顺序的 X[k16 + 16*k15]。
+    reg signed [WIDTH-1:0] result_re [0:N-1];
+    reg signed [WIDTH-1:0] result_im [0:N-1];
+
+    integer k15_w;
+    always @(posedge clk) begin
+        if (fft15_valid) begin
+            for (k15_w = 0; k15_w < N15; k15_w = k15_w + 1) begin
+                result_re[fft15_output_group + N16*k15_w] <= fft15_y_re[k15_w*WIDTH +: WIDTH];
+                result_im[fft15_output_group + N16*k15_w] <= fft15_y_im[k15_w*WIDTH +: WIDTH];
             end
         end
-    endgenerate
+    end
 
-    assign out_re = final_re_bus[out_addr*WIDTH +: WIDTH];
-    assign out_im = final_im_bus[out_addr*WIDTH +: WIDTH];
+    // 最后一组结果稳定时通知控制器，之后才进入 OUTPUT。
+    assign fft15_done = fft15_valid && (fft15_output_group == N16 - 1);
+
+    assign out_re = result_re[out_addr];
+    assign out_im = result_im[out_addr];
 
 endmodule
