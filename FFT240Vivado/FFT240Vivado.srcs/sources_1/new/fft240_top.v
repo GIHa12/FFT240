@@ -208,6 +208,40 @@ module fft240_top #(
         end
     endgenerate
 
+    // ------------------------------------------------------------------
+    // 对照参考：上面这段 generate 等价于把 16 路完全展开的显式写法。
+    // 展开写法每路复乘器与 k16、W240^(n15*k16) 一一对照，最直观；
+    // generate 写法则 16 路只写一份模板，改参数不用动 16 处。
+    // 下面只保留 k16=0/1 两路作示意，k16=2..15 完全同理：
+    //   - twiddle 索引依次为 group_index_ext * 8'd<k>
+    //   - 输入位选依次为 fft16_y_re/im[<k>*WIDTH +: WIDTH]
+    //   - 例化名/数组下标依次为 _<k>
+    // ------------------------------------------------------------------
+    //
+    // wire [7:0] group_index_ext = {4'b0000, fft16_output_group};
+    // wire signed [WIDTH-1:0] tw_w_re [0:N16-1];
+    // wire signed [WIDTH-1:0] tw_w_im [0:N16-1];
+    // wire signed [WIDTH-1:0] tw_p_re [0:N16-1];
+    // wire signed [WIDTH-1:0] tw_p_im [0:N16-1];
+    //
+    // // ---- k16 = 0 : W240^(n15*0) = 1 ----
+    // fft240_twiddle_rom #(.WIDTH(WIDTH), .FRAC(FRAC)) u_tw_rom_0 (
+    //     .index(group_index_ext * 8'd0), .w_re(tw_w_re[0]), .w_im(tw_w_im[0]));
+    // fft240_complex_mult #(.WIDTH(WIDTH), .FRAC(FRAC)) u_tw_mult_0 (
+    //     .ar(fft16_y_re[0*WIDTH +: WIDTH]), .ai(fft16_y_im[0*WIDTH +: WIDTH]),
+    //     .br(tw_w_re[0]), .bi(tw_w_im[0]), .yr(tw_p_re[0]), .yi(tw_p_im[0]));
+    // assign twiddle_row_re[0*WIDTH +: WIDTH] = tw_p_re[0];
+    // assign twiddle_row_im[0*WIDTH +: WIDTH] = tw_p_im[0];
+    //
+    // // ---- k16 = 1 : W240^(n15*1) ----
+    // fft240_twiddle_rom #(.WIDTH(WIDTH), .FRAC(FRAC)) u_tw_rom_1 (
+    //     .index(group_index_ext * 8'd1), .w_re(tw_w_re[1]), .w_im(tw_w_im[1]));
+    // fft240_complex_mult #(.WIDTH(WIDTH), .FRAC(FRAC)) u_tw_mult_1 (
+    //     .ar(fft16_y_re[1*WIDTH +: WIDTH]), .ai(fft16_y_im[1*WIDTH +: WIDTH]),
+    //     .br(tw_w_re[1]), .bi(tw_w_im[1]), .yr(tw_p_re[1]), .yi(tw_p_im[1]));
+    // assign twiddle_row_re[1*WIDTH +: WIDTH] = tw_p_re[1];
+    // assign twiddle_row_im[1*WIDTH +: WIDTH] = tw_p_im[1];
+
     always @(posedge clk) begin
         if (fft16_valid) begin
             twiddled_row_re[fft16_output_group] <= twiddle_row_re;
